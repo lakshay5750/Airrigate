@@ -1,0 +1,56 @@
+{
+  "farms": [
+    {
+      "name": "Green Acres",
+      "timezone": "Asia/Kolkata",
+      "gateway_key": "ga-gw-7f3c91",
+      "zones": [
+        {
+          "name": "Zone 1",
+          "area_hectares": 2.0,
+          "devices": [
+            {
+              "id": "GA-Z1-FLOW",
+              "type": "flow_meter"
+            },
+            {
+              "id": "GA-Z1-MOIST",
+              "type": "soil_moisture"
+            }
+          ]
+        },
+        {
+          "name": "Zone 2",
+          "area_hectares": 2.5,
+          "devices": [
+            {
+              "id": "GA-Z2-FLOW",
+              "type": "flow_meter"
+            },
+            {
+              "id": "GA-Z2-MOIST",
+              "type": "soil_moisture"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Hill Orchard",
+      "timezone": "Asia/Kolkata",
+      "gateway_key": "ho-gw-22b8e0",
+      "zones": [
+        {
+          "name": "Zone A",
+          "area_hectares": 1.2,
+          "devices": [
+            {
+              "id": "HO-ZA-FLOW",
+              "type": "flow_meter"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
