@@ -5,6 +5,7 @@ Test configuration.
 Uses SQLite in-memory via aiosqlite for isolated tests.
 Provides SQLite-compatible replacements for PostgreSQL JSONB and UUID.
 """
+
 import json
 import uuid
 
@@ -28,6 +29,7 @@ TEST_GATEWAY_KEY = "test-key-abc"
 
 class _JsonFallback(sa.TypeDecorator):
     """Store JSONB values as JSON text in SQLite."""
+
     impl = sa.Text
     cache_ok = True
 
@@ -40,6 +42,7 @@ class _JsonFallback(sa.TypeDecorator):
 
 class _UUIDFallback(sa.TypeDecorator):
     """Store UUID values as text in SQLite."""
+
     impl = sa.String(36)
     cache_ok = True
 
@@ -160,13 +163,6 @@ async def test_devices(db_session, test_zone):
 
 @pytest_asyncio.fixture(scope="function")
 async def client(engine):
-    from app.core.rate_limit import limiter
-
-    try:
-        limiter._storage.reset()
-    except Exception:
-        pass
-
     session_factory = async_sessionmaker(
         engine,
         class_=AsyncSession,
