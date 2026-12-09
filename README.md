@@ -200,17 +200,7 @@ REDIS_URL=redis://redis:6379
 RATE_LIMIT_TELEMETRY=60/minute
 ```
 
-### 5 — GitHub Actions CI (`.github/workflows/ci.yml`)
 
-Three jobs run on every push and pull request:
-
-| Job | What it does |
-|-----|-------------|
-| **test** | Installs deps, runs `pytest` on Python 3.11 |
-| **lint** | Runs `ruff check` on all source files |
-| **docker** | Builds the Docker image (runs only after `test` passes) |
-
----
 
 ## Design decisions
 
