@@ -8,7 +8,9 @@ Tests for all 5 bonus features:
   5. GitHub Actions CI — workflow file exists and is valid YAML
 """
 from __future__ import annotations
-
+from app.main import app
+from httpx import AsyncClient, ASGITransport
+from app.db.session import get_db
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
