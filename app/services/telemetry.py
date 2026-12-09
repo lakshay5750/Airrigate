@@ -81,6 +81,7 @@ async def ingest(
 ) -> TelemetryResponse:
 
     farm = await _get_farm_by_key(session, gateway_key)
+    print("AUTHENTICATED FARM:", farm.name, farm.id)
 
     if farm is None:
         raise ValueError("unknown gateway key")
@@ -95,6 +96,7 @@ async def ingest(
     farm_devices: dict[str, str] = {
         row.id: row.type for row in result.all()
     }
+    print("DEVICES FOUND:", farm_devices)
 
     now_utc = datetime.now(timezone.utc)
 

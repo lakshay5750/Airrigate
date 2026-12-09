@@ -1,10 +1,11 @@
+
 """
 Analytics service: daily rollup, gap detection, irrigation events.
 
 Time-series logic is implemented in Python (not pure SQL) for clarity and
 testability. SQL aggregates are used for simple sums/averages, but the
-sequential-pair logic (gaps, irrigation events) is easier to reason about and
-test when expressed as Python loops over an ordered result set.
+sequential-pair logic (gaps, irrigation events) is easier to reason about
+and test when expressed as Python loops over an ordered result set.
 
 The only exception is grouping readings by local date: we push that into SQL
 using AT TIME ZONE so PostgreSQL handles DST-safe date bucketing server-side.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
 import structlog
@@ -21,8 +23,6 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import Device, Farm, Reading, Rejection, Zone
-
-logger = structlog.get_logger(__name__)
 from app.schemas.schemas import (
     DailyRollupOut,
     DeviceCompleteness,
@@ -32,6 +32,8 @@ from app.schemas.schemas import (
     ReadingsPage,
     RejectionOut,
 )
+
+logger = structlog.get_logger(__name__)
 
 SLOT_MINUTES = 15
 GAP_THRESHOLD_MINUTES = 30
@@ -68,6 +70,7 @@ async def get_device_readings(
 
     if from_ts:
         q = q.where(Reading.ts >= from_ts)
+
     if to_ts:
         q = q.where(Reading.ts <= to_ts)
 
@@ -81,17 +84,23 @@ async def get_device_readings(
             )
 
     q = q.order_by(Reading.ts, Reading.seq).limit(limit + 1)
+
     result = await session.execute(q)
     rows = result.scalars().all()
 
     next_cursor = None
+
     if len(rows) > limit:
         rows = rows[:limit]
         last = rows[-1]
         next_cursor = _encode_cursor(last.ts, last.seq)
 
     items = [ReadingOut.model_validate(r) for r in rows]
-    return ReadingsPage(items=items, next_cursor=next_cursor)
+
+    return ReadingsPage(
+        items=items,
+        next_cursor=next_cursor,
+    )
 
 
 # ── Gaps ─────────────────────────────────────────────────────────────────────
@@ -103,27 +112,39 @@ async def get_device_gaps(
     from_ts: datetime | None = None,
     to_ts: datetime | None = None,
 ) -> list[GapOut]:
-    q = (
-        select(Reading.ts, Reading.seq)
-        .where(Reading.device_id == device_id)
+    q = select(Reading.ts, Reading.seq).where(
+        Reading.device_id == device_id
     )
+
     if from_ts:
         q = q.where(Reading.ts >= from_ts)
+
     if to_ts:
         q = q.where(Reading.ts <= to_ts)
+
     q = q.order_by(Reading.ts)
 
     result = await session.execute(q)
     readings = result.all()
 
     gaps: list[GapOut] = []
+
     for prev, curr in zip(readings, readings[1:]):
         diff_minutes = (curr.ts - prev.ts).total_seconds() / 60
+
         if diff_minutes > GAP_THRESHOLD_MINUTES:
             missing = int(diff_minutes // SLOT_MINUTES) - 1
+
             gaps.append(
-                GapOut(**{"from": prev.ts, "to": curr.ts, "missing_readings": missing})
+                GapOut(
+                    **{
+                        "from": prev.ts,
+                        "to": curr.ts,
+                        "missing_readings": missing,
+                    }
+                )
             )
+
     return gaps
 
 
@@ -136,15 +157,22 @@ async def get_zone_daily(
     from_date: date,
     to_date: date,
 ) -> list[DailyRollupOut]:
-    # Fetch the farm's timezone
+
+    # Fetch the zone
     zone_result = await session.execute(
         select(Zone).where(Zone.id == zone_id)
     )
+
     zone = zone_result.scalar_one_or_none()
+
     if zone is None:
         return []
 
-    farm_result = await session.execute(select(Farm).where(Farm.id == zone.farm_id))
+    # Fetch the farm's timezone
+    farm_result = await session.execute(
+        select(Farm).where(Farm.id == zone.farm_id)
+    )
+
     farm = farm_result.scalar_one_or_none()
     tz_name = farm.timezone if farm else "UTC"
 
@@ -152,16 +180,25 @@ async def get_zone_daily(
     dev_result = await session.execute(
         select(Device).where(Device.zone_id == zone_id)
     )
+
     devices = dev_result.scalars().all()
+
     if not devices:
         return []
 
     device_ids = [d.id for d in devices]
-    flow_devices = [d.id for d in devices if d.type == "flow_meter"]
-    moist_devices = [d.id for d in devices if d.type == "soil_moisture"]
+
+    flow_devices = [
+        d.id for d in devices
+        if d.type == "flow_meter"
+    ]
+
+    moist_devices = [
+        d.id for d in devices
+        if d.type == "soil_moisture"
+    ]
 
     # Group readings by local date using PostgreSQL AT TIME ZONE
-    # This correctly handles DST and is the idiomatic approach.
     sql = text(
         """
         SELECT
@@ -174,44 +211,72 @@ async def get_zone_daily(
         ORDER BY local_date, device_id, ts
         """
     )
+
+    # FIX: Pass Python date objects directly.
+    # Do not convert them to strings using isoformat().
     rows = (
         await session.execute(
             sql,
             {
                 "tz": tz_name,
                 "device_ids": device_ids,
-                "from_date": from_date.isoformat(),
-                "to_date": to_date.isoformat(),
+                "from_date": from_date,
+                "to_date": to_date,
             },
         )
     ).all()
 
-    # Group by date
-    from collections import defaultdict
-    by_date: dict[date, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    # Group readings by date and device
+    by_date: dict[date, dict[str, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+
     for row in rows:
         by_date[row.local_date][row.device_id].append(row.value)
 
+    # Generate daily rollup for every date in the requested range
     result: list[DailyRollupOut] = []
+
     cur = from_date
+
     while cur <= to_date:
         day_data = by_date.get(cur, {})
 
+        # Total water consumed by flow meters
         water = sum(
-            sum(day_data.get(d, []))
-            for d in flow_devices
+            sum(day_data.get(device_id, []))
+            for device_id in flow_devices
         )
 
-        all_moist = [v for d in moist_devices for v in day_data.get(d, [])]
-        avg_moist = round(sum(all_moist) / len(all_moist), 1) if all_moist else None
-        min_moist = round(min(all_moist), 1) if all_moist else None
+        # Moisture statistics
+        all_moist = [
+            value
+            for device_id in moist_devices
+            for value in day_data.get(device_id, [])
+        ]
 
+        avg_moist = (
+            round(sum(all_moist) / len(all_moist), 1)
+            if all_moist
+            else None
+        )
+
+        min_moist = (
+            round(min(all_moist), 1)
+            if all_moist
+            else None
+        )
+
+        # Device completeness
         completeness = []
-        for d in devices:
-            count = len(day_data.get(d.id, []))
+
+        for device in devices:
+            count = len(day_data.get(device.id, []))
+
             completeness.append(
                 DeviceCompleteness(
-                    device_id=d.id, completeness=round(count / 96 * 100, 1)
+                    device_id=device.id,
+                    completeness=round(count / 96 * 100, 1),
                 )
             )
 
@@ -224,6 +289,7 @@ async def get_zone_daily(
                 completeness=completeness,
             )
         )
+
         cur += timedelta(days=1)
 
     return result
@@ -239,69 +305,119 @@ async def get_zone_irrigation_events(
     to_date: date | None = None,
     include_over_irrigation: bool = False,
 ) -> list[IrrigationEventOut]:
+
     dev_result = await session.execute(
-        select(Device).where(Device.zone_id == zone_id, Device.type == "flow_meter")
+        select(Device).where(
+            Device.zone_id == zone_id,
+            Device.type == "flow_meter",
+        )
     )
+
     flow_devices = dev_result.scalars().all()
+
     if not flow_devices:
         return []
 
     moist_dev_result = await session.execute(
-        select(Device).where(Device.zone_id == zone_id, Device.type == "soil_moisture")
+        select(Device).where(
+            Device.zone_id == zone_id,
+            Device.type == "soil_moisture",
+        )
     )
+
     moist_devices = moist_dev_result.scalars().all()
 
     all_events: list[IrrigationEventOut] = []
 
     for device in flow_devices:
-        q = select(Reading).where(Reading.device_id == device.id)
+        q = select(Reading).where(
+            Reading.device_id == device.id
+        )
+
         if from_date:
-            q = q.where(Reading.ts >= datetime(from_date.year, from_date.month, from_date.day, tzinfo=timezone.utc))
+            q = q.where(
+                Reading.ts >= datetime(
+                    from_date.year,
+                    from_date.month,
+                    from_date.day,
+                    tzinfo=timezone.utc,
+                )
+            )
+
         if to_date:
-            end = datetime(to_date.year, to_date.month, to_date.day, 23, 59, 59, tzinfo=timezone.utc)
+            end = datetime(
+                to_date.year,
+                to_date.month,
+                to_date.day,
+                23,
+                59,
+                59,
+                tzinfo=timezone.utc,
+            )
+
             q = q.where(Reading.ts <= end)
+
         q = q.order_by(Reading.ts)
 
-        rows = (await session.execute(q)).scalars().all()
+        rows = (
+            await session.execute(q)
+        ).scalars().all()
 
         # Walk readings and find consecutive runs with value > 0,
-        # broken by a 0-value reading OR a gap > 15 minutes
-        event_start: Reading | None = None
+        # broken by a 0-value reading OR a gap > 15 minutes.
         event_readings: list[Reading] = []
 
-        def _flush(evs: list[IrrigationEventOut], rds: list[Reading]) -> None:
+        def _flush(
+            evs: list[IrrigationEventOut],
+            rds: list[Reading],
+        ) -> None:
             if not rds:
                 return
+
             evs.append(
                 IrrigationEventOut(
                     start=rds[0].ts,
                     end=rds[-1].ts,
                     readings=len(rds),
-                    total_litres=round(sum(r.value for r in rds), 2),
+                    total_litres=round(
+                        sum(r.value for r in rds),
+                        2,
+                    ),
                 )
             )
 
-        for i, r in enumerate(rows):
+        for r in rows:
             gap_break = False
+
             if event_readings:
                 prev = event_readings[-1]
-                diff = (r.ts - prev.ts).total_seconds() / 60
+
+                diff = (
+                    r.ts - prev.ts
+                ).total_seconds() / 60
+
                 if diff > SLOT_MINUTES:
                     gap_break = True
 
             if r.value > 0 and not gap_break:
                 event_readings.append(r)
+
             else:
                 _flush(all_events, event_readings)
-                event_readings = [r] if r.value > 0 else []
+
+                event_readings = (
+                    [r] if r.value > 0 else []
+                )
 
         _flush(all_events, event_readings)
 
     # Optional over-irrigation flag
     if include_over_irrigation and moist_devices:
-        moist_device_ids = [d.id for d in moist_devices]
+        moist_device_ids = [
+            d.id for d in moist_devices
+        ]
+
         for ev in all_events:
-            # Find the last moisture reading before the event start
             moist_q = (
                 select(Reading.value)
                 .where(
@@ -311,11 +427,16 @@ async def get_zone_irrigation_events(
                 .order_by(Reading.ts.desc())
                 .limit(1)
             )
-            moist_row = (await session.execute(moist_q)).scalar_one_or_none()
+
+            moist_row = (
+                await session.execute(moist_q)
+            ).scalar_one_or_none()
+
             if moist_row is not None:
                 ev.over_irrigation = moist_row >= 40.0
 
     all_events.sort(key=lambda e: e.start)
+
     return all_events
 
 
@@ -329,9 +450,25 @@ async def get_farm_rejections(
     limit: int = 100,
     offset: int = 0,
 ) -> list[RejectionOut]:
-    q = select(Rejection).where(Rejection.farm_id == farm_id)
+
+    q = select(Rejection).where(
+        Rejection.farm_id == farm_id
+    )
+
     if reason:
         q = q.where(Rejection.reason == reason)
-    q = q.order_by(Rejection.received_at.desc()).limit(limit).offset(offset)
-    rows = (await session.execute(q)).scalars().all()
-    return [RejectionOut.model_validate(r) for r in rows]
+
+    q = (
+        q.order_by(Rejection.received_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+
+    rows = (
+        await session.execute(q)
+    ).scalars().all()
+
+    return [
+        RejectionOut.model_validate(r)
+        for r in rows
+    ]
