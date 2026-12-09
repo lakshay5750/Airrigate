@@ -18,7 +18,7 @@ docker compose up -d --build
 This starts:
 - FastAPI
 - PostgreSQL
-- Redis
+
 
 ==================================================
 3. CHECK CONTAINERS

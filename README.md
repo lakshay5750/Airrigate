@@ -8,58 +8,71 @@ A REST API that ingests sensor readings from irrigation farm gateways, validates
 
 ```bash
 # 1. Clone and enter the repo
-git clone <repo-url> && cd airrigate
+git clone <repo-url>
+cd airrigate
 
-# 2. Start the API, database, and Redis
-docker-compose up --build
+# 2. Start the API and database
+docker compose up --build
 
 # API available at http://localhost:8000
 # Swagger UI:        http://localhost:8000/docs
+# ReDoc:             http://localhost:8000/redoc
 ```
 
-`docker-compose up` runs three things automatically:
-1. `alembic upgrade head` — applies all schema migrations
-2. `python -m scripts.seed` — loads farms, zones and devices from `seed.json` (hashes gateway keys)
-3. `uvicorn` — starts the API server on port 8000
+`docker compose up` runs the application startup process automatically:
+
+1. `alembic upgrade head` — applies all schema migrations.
+2. `python -m scripts.seed` — loads farms, zones, and devices from `seed.json` and generates/hashes gateway keys.
+3. `uvicorn` — starts the API server on port 8000.
 
 ---
 
-## Replay the sample telemetry
+## Replay the Sample Telemetry
 
 In a second terminal, after the API is running:
 
 ```bash
 python -m scripts.replay
-# Options: --url http://localhost:8000  --batch-size 100
+
+# Options:
+# --url http://localhost:8000
+# --batch-size 100
 ```
 
 ---
 
-## Run the tests
+## Run the Tests
+
+Install dependencies:
 
 ```bash
 pip install -r requirements.txt
+```
+
+Run the test suite:
+
+```bash
 pytest -v
 ```
 
-Tests use an in-memory SQLite database — no running Postgres or Redis required.
+Tests use an in-memory SQLite database, so a running PostgreSQL database instance is not required for testing.
 
 ---
 
 ## API Reference
 
 | Method | Path | Description |
-|--------|------|-------------|
+|---|---|---|
 | `POST` | `/telemetry` | Ingest a batch of readings (`X-GatewayKey` header required) |
 | `GET` | `/devices/{id}/readings` | Readings sorted by `ts`, cursor-paginated |
 | `GET` | `/devices/{id}/gaps` | Missing-data periods for a device |
 | `GET` | `/zones/{id}/daily` | Daily rollup (`from` and `to` as `YYYY-MM-DD`) |
-| `GET` | `/zones/{id}/irrigation-events` | Irrigation events (`over_irrigation=true` for bonus flag) |
+| `GET` | `/zones/{id}/irrigation-events` | Irrigation events, with optional over-irrigation flag |
 | `GET` | `/farms/{id}/rejections` | Rejected readings, filterable by `reason` |
 
-Full interactive docs at `/docs` (Swagger UI) and `/redoc`.
+Full interactive API documentation is available at `/docs` (Swagger UI) and `/redoc`.
 
-### Example: ingest readings
+### Example: Ingest Readings
 
 ```bash
 curl -X POST http://localhost:8000/telemetry \
@@ -67,27 +80,38 @@ curl -X POST http://localhost:8000/telemetry \
   -H "X-GatewayKey: ga-gw-7f3c91" \
   -d '{
     "readings": [
-      {"device_id": "GA-Z1-FLOW", "seq": 1, "ts": "2026-11-10T00:00:00Z", "value": 150.0}
+      {
+        "device_id": "GA-Z1-FLOW",
+        "seq": 1,
+        "ts": "2026-11-10T00:00:00Z",
+        "value": 150.0
+      }
     ]
   }'
 ```
 
+Example response:
+
 ```json
-{"accepted": 1, "duplicates": 0, "rejected": []}
+{
+  "accepted": 1,
+  "duplicates": 0,
+  "rejected": []
+}
 ```
 
 ---
 
 ## Schema
 
-```
+```text
 farms
   id                 uuid PK
   name               varchar(255)
   timezone           varchar(64)       IANA timezone (e.g. "Asia/Kolkata")
-  gateway_key        varchar(128)      raw key — displayed once at seed time only
-  gateway_key_hash   varchar(128)      bcrypt hash — used for all auth comparisons
-  gateway_key_prefix varchar(8)        first 8 chars — indexed for fast pre-filter
+  gateway_key        varchar(128)
+  gateway_key_hash   varchar(128)      bcrypt hash used for authentication
+  gateway_key_prefix varchar(8)        first 8 chars, indexed for fast pre-filter
 
 zones
   id                 uuid PK
@@ -118,46 +142,67 @@ rejections
 
 ---
 
-## Ingestion rules
+## Ingestion Rules
 
-Each reading is validated in this order; the first failure stops processing for that reading:
+Each reading is validated in this order. The first failure stops processing for that reading:
 
-1. **`unknown_device`** — `device_id` not in this gateway's farm
-2. **`invalid_timestamp`** — `ts` is not a valid ISO 8601 string with a timezone offset
-3. **`future_timestamp`** — `ts` is more than 5 minutes ahead of server time
-4. **`out_of_range`** — flow meter outside [0, 2000] L or moisture outside [0, 100] %
-5. **Duplicate (silent skip)** — `(device_id, seq)` already stored; counted as `duplicates`
+1. **`unknown_device`** — `device_id` does not belong to the authenticated gateway's farm.
+2. **`invalid_timestamp`** — `ts` is not a valid ISO 8601 string with a timezone offset.
+3. **`future_timestamp`** — `ts` is more than 5 minutes ahead of server time.
+4. **`out_of_range`** — flow meter value is outside [0, 2000] L or soil moisture is outside [0, 100] %.
+5. **Duplicate (silent skip)** — `(device_id, seq)` already exists; counted as `duplicates`.
+
+The maximum batch size is configurable through `MAX_BATCH_SIZE`, which defaults to 500 readings.
 
 ---
 
-## Additional features
+## Additional Features
 
-### 1 — Hashed gateway keys (`app/core/security.py`)
+### 1. Hashed Gateway Keys
 
-Gateway keys are hashed with **bcrypt (cost 12)** before being stored. Auth uses a two-step lookup to avoid verifying every farm on every request:
+Implemented in `app/core/security.py`.
 
-1. `WHERE gateway_key_prefix = key[:8]` — fast indexed filter to narrow candidates
-2. `bcrypt.checkpw(key, hash)` — constant-time verification on the O(1) candidates
+Gateway keys are hashed using **bcrypt (cost factor 12)** before being used for authentication. The implementation uses a two-step lookup to avoid verifying every farm on every request:
 
-The raw key is stored in `gateway_key` only so the seed script can print it once. All auth code paths use `gateway_key_hash` exclusively.
+1. **Prefix lookup:** `WHERE gateway_key_prefix = key[:8]` — uses an indexed column to narrow down candidate farms.
+2. **Hash verification:** `bcrypt.checkpw(key, hash)` — verifies the supplied key against the stored bcrypt hash.
 
+Authentication uses `gateway_key_hash` rather than comparing raw gateway keys.
+
+Example authentication outcomes:
+
+```text
+Wrong key, correct prefix:
+Prefix filter matches → bcrypt verification fails → 401 Unauthorized
+
+Correct key:
+Prefix filter matches → bcrypt verification succeeds → 200 OK
+
+Completely wrong key:
+Prefix filter returns no candidates → 401 Unauthorized
 ```
-wrong key, correct prefix  → prefix filter matches, bcrypt compare fails → 401
-correct key                → prefix filter matches, bcrypt compare passes → 200
-completely wrong key       → prefix filter returns no rows               → 401
-```
 
-### 2 — Over-irrigation flag (`GET /zones/{id}/irrigation-events?over_irrigation=true`)
+### 2. Over-Irrigation Flag
 
-Each irrigation event gets an `over_irrigation` boolean:
+Available through:
 
-- `true` — the last soil-moisture reading recorded **before the event started** was ≥ 40%
-- `false` — it was < 40%
-- `null` — no prior moisture reading exists for the zone
+`GET /zones/{id}/irrigation-events?over_irrigation=true`
+
+When enabled, each irrigation event includes an `over_irrigation` field based on the last soil-moisture reading recorded **before the event started**.
+
+Possible values:
+
+- `true` — previous soil-moisture reading was greater than or equal to 40%.
+- `false` — previous soil-moisture reading was below 40%.
+- `null` — no previous soil-moisture reading exists for the zone.
+
+Example request:
 
 ```bash
 curl "http://localhost:8000/zones/{zone_id}/irrigation-events?over_irrigation=true"
 ```
+
+Example response:
 
 ```json
 [
@@ -171,70 +216,68 @@ curl "http://localhost:8000/zones/{zone_id}/irrigation-events?over_irrigation=tr
 ]
 ```
 
-### 3 — Structured JSON logging (`app/core/logging.py`, `app/core/middleware.py`)
+---
 
-Every log line is a JSON object. A UUID4 **request ID** is injected into structlog's context-var store by `RequestIDMiddleware` at the start of each request and cleared after, so it appears on every line produced during that request — including deep inside service functions.
-
-```json
-{"event": "telemetry batch processed", "request_id": "a3f1c...", "farm_id": "...",
- "accepted": 96, "duplicates": 2, "rejected": 0,
- "logger": "app.api.routes.telemetry", "level": "info",
- "timestamp": "2026-12-07T10:00:00.123456Z"}
-```
-
-The `X-Request-ID` response header echoes the ID back so callers can correlate their own logs with ours. If the caller supplies `X-Request-ID`, that value is reused unchanged.
-
-Set `JSON_LOGS=false` in `.env` for pretty coloured console output during local development.
-
-### 4 — Rate limiting per gateway key (`app/core/rate_limit.py`)
-
-`POST /telemetry` is rate-limited to **60 requests per minute per gateway key** using [slowapi](https://github.com/laurentS/slowapi). Exceeding the limit returns `429 Too Many Requests`.
-
-- Key function: `X-GatewayKey` header, falling back to client IP
-- Backend: **Redis** when `REDIS_URL` is set (distributed, works across multiple API instances); **in-memory** otherwise (suitable for single-process dev/test)
-- Limit is configurable via `RATE_LIMIT_TELEMETRY` in `.env` (e.g. `"120/minute"`, `"10/second"`)
-
-```bash
-# Redis is included in docker-compose and wired automatically
-REDIS_URL=redis://redis:6379
-RATE_LIMIT_TELEMETRY=60/minute
-```
-
-
-
-## Design decisions
+## Design Decisions
 
 ### Why bcrypt with a prefix index?
 
-Bcrypt is intentionally slow (that's the point), so verifying every farm row on every request would be unacceptably expensive at scale. The `gateway_key_prefix` column (first 8 chars, indexed) narrows the candidate list to effectively one row in practice, making auth O(one bcrypt verify) regardless of how many farms exist.
+Bcrypt is intentionally computationally expensive, which makes it suitable for securely hashing gateway keys.
 
-### Why Python for sequential analytics instead of SQL?
+However, verifying every farm's hash on every request would be inefficient. The `gateway_key_prefix` column stores the first eight characters of the key and is indexed.
 
-Gap detection and irrigation event splitting both require walking a sorted sequence and maintaining running state. This is clearer and more testable in Python. Daily rollup bucketing uses SQL `AT TIME ZONE` because PostgreSQL handles DST-safe local-date conversion correctly server-side.
+This narrows down the candidate farms before bcrypt verification, usually requiring only one hash comparison.
 
-### Idempotent ingestion
+### Why Python for Sequential Analytics Instead of SQL?
 
-The `UNIQUE(device_id, seq)` constraint is the authority on duplicates. `INSERT … ON CONFLICT DO NOTHING` returns the rowcount, so we count duplicates from the difference. A Python pre-check would have a TOCTOU race under concurrent batches.
+Gap detection and irrigation-event splitting require processing readings in chronological order while maintaining running state.
 
-### Timestamps: always UTC in the DB
+Implementing this logic in Python makes it easier to understand, test, and maintain.
 
-All `ts` values are stored as `timestamptz` (UTC). The farm's timezone is applied only at query time. This avoids ambiguity at DST transitions.
+Daily rollup bucketing uses SQL `AT TIME ZONE` because PostgreSQL handles timezone conversion and daylight-saving transitions correctly.
 
-### Pagination
+### Idempotent Ingestion
 
-Cursor-based on readings uses an opaque base64-encoded `(ts, seq)` cursor. Stable under inserts, efficient with the `(device_id, ts)` composite index.
+The `UNIQUE(device_id, seq)` database constraint is the authority on duplicate detection.
+
+`INSERT ... ON CONFLICT DO NOTHING` prevents duplicate readings from being inserted. The affected row count is used to calculate the number of duplicates.
+
+A separate Python pre-check is avoided because it could introduce a race condition when multiple batches are processed concurrently.
+
+### Timestamps: Always UTC in the Database
+
+All timestamps are stored as `timestamptz` (UTC).
+
+The farm's configured timezone is applied during analytical queries. This avoids ambiguity around daylight-saving transitions and keeps timestamp storage consistent.
+
+### Cursor-Based Pagination
+
+Reading pagination uses an opaque Base64-encoded `(ts, seq)` cursor.
+
+This provides stable pagination using chronological ordering and supports efficient queries with the `(device_id, ts)` composite index.
 
 ---
 
-## Configuration reference
+## Configuration Reference
 
 | Variable | Default | Description |
-|----------|---------|-------------|
-| `DATABASE_URL` | `postgresql+asyncpg://...` | Async Postgres DSN |
-| `MAX_BATCH_SIZE` | `500` | Max readings per POST /telemetry |
-| `FUTURE_TOLERANCE_SECONDS` | `300` | How far ahead a timestamp can be |
-| `JSON_LOGS` | `true` | `false` for pretty dev console output |
-| `REDIS_URL` | `""` | Redis DSN for distributed rate limiting |
-| `RATE_LIMIT_TELEMETRY` | `"60/minute"` | Per-key rate limit on POST /telemetry |
+|---|---|---|
+| `DATABASE_URL` | `postgresql+asyncpg://...` | Async PostgreSQL connection string |
+| `MAX_BATCH_SIZE` | `500` | Maximum readings per `POST /telemetry` request |
+| `FUTURE_TOLERANCE_SECONDS` | `300` | Maximum allowed future timestamp tolerance in seconds |
 
-Copy `.env.example` to `.env` and edit as needed.
+Copy `.env.example` to `.env` and update the values as needed.
+
+---
+
+## Technologies Used
+
+- **Backend:** Python, FastAPI
+- **Database:** PostgreSQL
+- **ORM / Database Access:** SQLAlchemy (async)
+- **Migrations:** Alembic
+- **Authentication:** bcrypt
+- **Validation:** Pydantic
+- **Testing:** Pytest, SQLite
+- **Containerization:** Docker, Docker Compose
+
