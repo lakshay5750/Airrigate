@@ -130,7 +130,7 @@ Each reading is validated in this order; the first failure stops processing for 
 
 ---
 
-## Bonus features
+## Additional features
 
 ### 1 — Hashed gateway keys (`app/core/security.py`)
 
